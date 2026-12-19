@@ -1,0 +1,222 @@
+name: Test Docker build (fork, upstream sources)
+
+# Run this from a FORK. It takes everything from the upstream repo (docker/
+# build files at a tag, plus the release ZIPs) and builds the multi-arch image
+# into the fork's own GHCR namespace. Manual only; tags are prefixed "test-".
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: "Upstream repository to fetch build files and releases from"
+        default: tonikelope/megabasterd
+        required: true
+      tag:
+        description: "Upstream release tag (empty = latest release)"
+        default: ""
+        required: false
+      push:
+        description: "Push the image to this fork's GHCR (off = build only)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  UPSTREAM: ${{ inputs.upstream_repo }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      has_arm64: ${{ steps.resolve.outputs.has_arm64 }}
+    steps:
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ inputs.tag }}"
+          if [ -z "$tag" ]; then
+            tag="$(gh release view --repo "$UPSTREAM" --json tagName --jq .tagName)"
+          fi
+          echo "Using $UPSTREAM @ $tag"
+          names="$(gh api "repos/${UPSTREAM}/releases/tags/${tag}" --jq '.assets[].name')"
+          echo "$names"
+          grep -Eq -- '-Linux-x64\.zip$' <<< "$names" || { echo "No Linux-x64.zip on release $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if grep -Eq -- '-Linux-arm64\.zip$' <<< "$names"; then
+            echo "has_arm64=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_arm64=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Only runs when the upstream release has no arm64 ZIP (cross-build needs x86-64).
+  arm64-package:
+    needs: prepare
+    if: needs.prepare.outputs.has_arm64 != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet
+
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.upstream_repo }}
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Download the x64 ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$UPSTREAM" \
+            --pattern 'MegaBasterd2-*-Linux-x64.zip' --dir "$RUNNER_TEMP/x64"
+          [ "$(ls "$RUNNER_TEMP/x64" | wc -l)" = 1 ]
+
+      - name: Cross-build the ARM64 package
+        run: |
+          JOBS="$(nproc)" bash docker/build-arm64.sh "$(echo "$RUNNER_TEMP"/x64/*.zip)"
+          sha256sum docker/dist/*-Linux-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-arm64
+          path: docker/dist/*-Linux-arm64.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: [prepare, arm64-package]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && (needs.arm64-package.result == 'success' || needs.arm64-package.result == 'skipped') }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: x64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Prepare names
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      # Upstream's docker/ directory at the release tag, not the fork's copy.
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.upstream_repo }}
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+
+      - name: Download upstream release ZIP as docker/app.zip
+        if: matrix.arch == 'x64' || needs.prepare.outputs.has_arm64 == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$TAG" --repo "$UPSTREAM" \
+            --pattern "MegaBasterd2-*-Linux-${{ matrix.arch }}.zip" --dir "$RUNNER_TEMP/zip"
+          [ "$(ls "$RUNNER_TEMP/zip" | wc -l)" = 1 ]
+          zip="$(echo "$RUNNER_TEMP"/zip/*.zip)"
+          expected="$(gh api "repos/${UPSTREAM}/releases/tags/${TAG}" \
+            --jq ".assets[] | select(.name==\"$(basename "$zip")\") | .digest" | sed 's/^sha256://')"
+          actual="$(sha256sum "$zip" | cut -d' ' -f1)"
+          if [ -n "$expected" ] && [ "$expected" != "$actual" ]; then
+            echo "SHA-256 mismatch for $zip"; exit 1
+          fi
+          [ -n "$expected" ] || echo "::warning::No digest published for $(basename "$zip"); not verified"
+          cp "$zip" docker/app.zip
+
+      - name: Fetch the cross-built ARM64 ZIP
+        if: matrix.arch == 'arm64' && needs.prepare.outputs.has_arm64 != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: app-arm64
+          path: ${{ runner.temp }}/arm64
+
+      - name: Place cross-built ZIP
+        if: matrix.arch == 'arm64' && needs.prepare.outputs.has_arm64 != 'true'
+        run: cp "$RUNNER_TEMP"/arm64/*-Linux-arm64.zip docker/app.zip
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: inputs.push
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: docker
+          file: docker/Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: ${{ inputs.push && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) || 'type=cacheonly' }}
+          cache-from: type=gha,scope=test-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=test-${{ matrix.arch }}
+
+      - name: Export digest
+        if: inputs.push
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+
+      - if: inputs.push
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish multi-arch test tag
+    if: inputs.push
+    runs-on: ubuntu-latest
+    needs: [prepare, build]
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Prepare names
+        run: |
+          echo "VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create manifest list
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create -t "${IMAGE}:test-${VERSION}" \
+            $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Inspect result
+        run: docker buildx imagetools inspect "${IMAGE}:test-${VERSION}"
